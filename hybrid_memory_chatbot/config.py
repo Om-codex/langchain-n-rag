@@ -33,7 +33,7 @@ class Settings(BaseSettings):
 
     groq_api_key: SecretStr | None = None
 
-    llm_model: str = "openai/gpt-oss-20b"
+    llm_model: str = "openai/gpt-oss-120b"
     llm_temperature: float = 0.0
     llm_max_retries: int = 2
     llm_timeout_seconds: float = 60.0
