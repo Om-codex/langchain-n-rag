@@ -1,4 +1,4 @@
-"""Streamlit UI for Phase 1: PostgreSQL-backed short-term memory."""
+"""Streamlit UI for the hybrid-memory chatbot."""
 
 from pathlib import Path
 import sys
@@ -13,16 +13,19 @@ from sqlalchemy import text
 
 from chains.chatbot import ask, get_session_history
 from db.connection import SessionFactory
+from memory.qdrant_memory import delete_memories_for_user
 
 
-st.set_page_config(page_title="Hybrid Memory - Phase 1", page_icon="💬")
-st.title("Phase 1 — Short-term memory (PostgreSQL)")
+st.set_page_config(page_title="Hybrid Memory Chatbot", page_icon="🧠")
+st.title("Hybrid Memory Chatbot")
+st.caption("PostgreSQL short-term history + Qdrant long-term memory")
 
 st.sidebar.header("Conversation")
 user_id = st.sidebar.text_input("User ID", value="123").strip() or "123"
 session_id = f"user:{user_id}"
 
 st.sidebar.caption(f"Session: `{session_id}`")
+st.sidebar.warning("Development only: this user ID is not authenticated.")
 
 
 def load_rows(sid: str) -> list[dict]:
@@ -63,7 +66,37 @@ if st.sidebar.button("Clear short-term history"):
     get_session_history(session_id).clear()
     st.rerun()
 
-with st.sidebar.expander("Database rows"):
+st.sidebar.caption(
+    "This clears PostgreSQL messages only. Long-term memories remain."
+)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("Long-term memory")
+st.sidebar.caption(
+    "Long-term memories are extracted after each completed turn."
+)
+
+confirm_delete = st.sidebar.checkbox(
+    "I understand this permanently deletes memories for this user."
+)
+
+if st.sidebar.button(
+    "Clear long-term memories",
+    disabled=not confirm_delete,
+):
+    try:
+        deleted = delete_memories_for_user(user_id)
+    except Exception as exc:
+        st.sidebar.error(
+            f"Could not clear long-term memories: {type(exc).__name__}"
+        )
+    else:
+        if deleted:
+            st.sidebar.success(f"Deleted {deleted} long-term memories.")
+        else:
+            st.sidebar.info("No long-term memories found for this user.")
+
+with st.sidebar.expander("Short-term message rows"):
     if rows:
         st.json(rows)
     else:
@@ -75,7 +108,7 @@ if question:
     with st.chat_message("user"):
         st.write(question)
 
-    with st.spinner("Thinking…"):
+    with st.spinner("Thinking with history and memory…"):
         try:
             answer = ask(question, user_id)
         except Exception as exc:
