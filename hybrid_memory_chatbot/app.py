@@ -17,7 +17,7 @@ from memory.qdrant_memory import delete_memories_for_user
 
 
 st.set_page_config(page_title="Hybrid Memory Chatbot", page_icon="🧠")
-st.title("Hybrid Memory Chatbot")
+st.title("Hybrid Memory Chatbot Prototype")
 st.caption("PostgreSQL short-term history + Qdrant long-term memory")
 
 st.sidebar.header("Conversation")
@@ -48,12 +48,33 @@ def load_rows(sid: str) -> list[dict]:
     return rows
 
 
+def _memory_to_dict(memory: object) -> dict:
+    """Return a Streamlit-safe plain dict for one used memory."""
+    if isinstance(memory, dict):
+        memory_type = memory.get("memory_type", "fact")
+        return {
+            "content": str(memory.get("content", "")),
+            "memory_type": getattr(memory_type, "value", memory_type),
+            "importance": int(memory.get("importance", 3)),
+            "memory_key": str(memory.get("memory_key", "")),
+        }
+
+    memory_type = getattr(memory, "memory_type", "fact")
+    return {
+        "content": str(getattr(memory, "content", "")),
+        "memory_type": getattr(memory_type, "value", memory_type),
+        "importance": int(getattr(memory, "importance", 3)),
+        "memory_key": str(getattr(memory, "memory_key", "")),
+    }
+
+
 # Reset the local view when the user switches.
 if st.session_state.get("active_user_id") != user_id:
     st.session_state.active_user_id = user_id
     st.session_state.last_memory_user_id = None
     st.session_state.last_used_memories = []
     st.session_state.last_answer_question = ""
+    st.session_state.show_used_memories = False
     st.rerun()
 
 rows = load_rows(session_id)
@@ -80,18 +101,36 @@ st.sidebar.caption(
 )
 
 has_last_answer = st.session_state.get("last_memory_user_id") == user_id
-used_memories = (
-    st.session_state.get("last_used_memories", [])
-    if has_last_answer
-    else []
-)
+used_memories = [
+    _memory_to_dict(memory)
+    for memory in (
+        st.session_state.get("last_used_memories", [])
+        if has_last_answer
+        else []
+    )
+]
 
-show_label = "Show memories used in this answer"
 if has_last_answer:
-    show_label = f"{show_label} ({len(used_memories)})"
+    noun = "memory" if len(used_memories) == 1 else "memories"
+    st.sidebar.caption(
+        f"Last answer used {len(used_memories)} long-term {noun}."
+    )
 
-if st.sidebar.button(show_label, disabled=not has_last_answer):
-    if not used_memories:
+if st.sidebar.button(
+    "Show memories used in this answer",
+    disabled=not has_last_answer,
+    key="toggle_used_memories",
+):
+    st.session_state.show_used_memories = not st.session_state.get(
+        "show_used_memories",
+        False,
+    )
+    st.rerun()
+
+if st.session_state.get("show_used_memories", False):
+    if not has_last_answer:
+        st.sidebar.info("Ask a question first to see memories used.")
+    elif not used_memories:
         st.sidebar.info("No long-term memories were used for that answer.")
     else:
         used_question = st.session_state.get("last_answer_question", "")
@@ -100,16 +139,12 @@ if st.sidebar.button(show_label, disabled=not has_last_answer):
             st.sidebar.caption(f"For: {used_question}")
 
         for index, memory in enumerate(used_memories, start=1):
-            memory_type = getattr(
-                memory.memory_type,
-                "value",
-                memory.memory_type,
-            )
             st.sidebar.markdown(
-                f"**{index}. [{memory_type}]** {memory.content}"
+                f"**{index}. [{memory['memory_type']}]** {memory['content']}"
             )
             st.sidebar.caption(
-                f"importance={memory.importance} · key=`{memory.memory_key}`"
+                f"importance={memory['importance']} · "
+                f"key=`{memory['memory_key']}`"
             )
 
 st.sidebar.markdown("---")
@@ -132,6 +167,7 @@ if st.sidebar.button(
             st.session_state.last_memory_user_id = None
             st.session_state.last_used_memories = []
             st.session_state.last_answer_question = ""
+            st.session_state.show_used_memories = False
             st.sidebar.success(f"Deleted {deleted} long-term memories.")
         else:
             st.sidebar.info("No long-term memories found for this user.")
@@ -157,7 +193,10 @@ if question:
 
     st.session_state.last_memory_user_id = user_id
     st.session_state.last_answer_question = question
-    st.session_state.last_used_memories = context.memories
+    st.session_state.last_used_memories = [
+        _memory_to_dict(memory) for memory in context.memories
+    ]
+    st.session_state.show_used_memories = False
 
     with st.chat_message("assistant"):
         st.write(answer)
