@@ -2,7 +2,7 @@ import os
 
 from pathlib import Path
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -73,6 +73,28 @@ class Settings(BaseSettings):
     qdrant_upsert_batch_size: int = 100
     qdrant_timeout_seconds: float = 30.0
 
+    # -------------------------------------
+    # Memory Context Configuration
+    # -------------------------------------
+
+    # Empty .env placeholders are treated as unset; memory/context.py owns
+    # the safe defaults used when these values are not configured.
+    memory_window_size: int | None = None
+    memory_top_k: int | None = None
+    memory_score_threshold: float | None = None
+    memory_token_budget: int | None = None
+
+    @field_validator(
+        "memory_window_size",
+        "memory_top_k",
+        "memory_score_threshold",
+        "memory_token_budget",
+        mode="before",
+    )
+    @classmethod
+    def _blank_memory_value_to_none(cls, value: object) -> object:
+        """Allow empty MEMORY_* placeholders in .env files."""
+        return None if value in (None, "") else value
 
     # -------------------------------------
     # Database Configuration
