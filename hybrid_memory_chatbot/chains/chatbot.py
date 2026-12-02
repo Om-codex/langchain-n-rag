@@ -14,7 +14,12 @@ from langchain_groq import ChatGroq
 from config import settings
 from db.chat_history import PostgresChatMessageHistory
 from db.connection import SessionFactory, init_db
-from memory.context import build_context, remember_turn, session_id_for
+from memory.context import (
+    MemoryContext,
+    build_context,
+    remember_turn,
+    session_id_for,
+)
 
 init_db()
 
@@ -80,8 +85,11 @@ def _answer_text(response) -> str:
     return content.strip() if isinstance(content, str) else str(content)
 
 
-def ask(question: str, user_id: str) -> str:
-    """Answer with short-term history plus relevant long-term memories."""
+def ask_with_context(
+    question: str,
+    user_id: str,
+) -> tuple[str, MemoryContext]:
+    """Answer and return the exact context used for that answer."""
     session_id = session_id_for(user_id)
     history = get_session_history(session_id)
 
@@ -108,6 +116,12 @@ def ask(question: str, user_id: str) -> str:
         session_id=session_id,
     )
 
+    return answer, context
+
+
+def ask(question: str, user_id: str) -> str:
+    """Answer with short-term history plus relevant long-term memories."""
+    answer, _ = ask_with_context(question, user_id)
     return answer
 
 
