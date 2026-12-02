@@ -11,7 +11,7 @@ if str(_PACKAGE_DIR) not in sys.path:
 import streamlit as st
 from sqlalchemy import text
 
-from chains.chatbot import ask, get_session_history
+from chains.chatbot import ask_with_context, get_session_history
 from db.connection import SessionFactory
 from memory.qdrant_memory import delete_memories_for_user
 
@@ -51,6 +51,9 @@ def load_rows(sid: str) -> list[dict]:
 # Reset the local view when the user switches.
 if st.session_state.get("active_user_id") != user_id:
     st.session_state.active_user_id = user_id
+    st.session_state.last_memory_user_id = None
+    st.session_state.last_used_memories = []
+    st.session_state.last_answer_question = ""
     st.rerun()
 
 rows = load_rows(session_id)
@@ -76,6 +79,40 @@ st.sidebar.caption(
     "Long-term memories are extracted after each completed turn."
 )
 
+has_last_answer = st.session_state.get("last_memory_user_id") == user_id
+used_memories = (
+    st.session_state.get("last_used_memories", [])
+    if has_last_answer
+    else []
+)
+
+show_label = "Show memories used in this answer"
+if has_last_answer:
+    show_label = f"{show_label} ({len(used_memories)})"
+
+if st.sidebar.button(show_label, disabled=not has_last_answer):
+    if not used_memories:
+        st.sidebar.info("No long-term memories were used for that answer.")
+    else:
+        used_question = st.session_state.get("last_answer_question", "")
+
+        if used_question:
+            st.sidebar.caption(f"For: {used_question}")
+
+        for index, memory in enumerate(used_memories, start=1):
+            memory_type = getattr(
+                memory.memory_type,
+                "value",
+                memory.memory_type,
+            )
+            st.sidebar.markdown(
+                f"**{index}. [{memory_type}]** {memory.content}"
+            )
+            st.sidebar.caption(
+                f"importance={memory.importance} · key=`{memory.memory_key}`"
+            )
+
+st.sidebar.markdown("---")
 confirm_delete = st.sidebar.checkbox(
     "I understand this permanently deletes memories for this user."
 )
@@ -92,6 +129,9 @@ if st.sidebar.button(
         )
     else:
         if deleted:
+            st.session_state.last_memory_user_id = None
+            st.session_state.last_used_memories = []
+            st.session_state.last_answer_question = ""
             st.sidebar.success(f"Deleted {deleted} long-term memories.")
         else:
             st.sidebar.info("No long-term memories found for this user.")
@@ -110,10 +150,14 @@ if question:
 
     with st.spinner("Thinking with history and memory…"):
         try:
-            answer = ask(question, user_id)
+            answer, context = ask_with_context(question, user_id)
         except Exception as exc:
             st.error(f"Chat failed: {type(exc).__name__}: {exc}")
             st.stop()
+
+    st.session_state.last_memory_user_id = user_id
+    st.session_state.last_answer_question = question
+    st.session_state.last_used_memories = context.memories
 
     with st.chat_message("assistant"):
         st.write(answer)
