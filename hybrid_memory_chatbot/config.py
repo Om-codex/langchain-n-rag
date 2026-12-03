@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     memory_top_k: int | None = None
     memory_score_threshold: float | None = None
     memory_token_budget: int | None = None
+    memory_long_term_ratio: float = 0.40
 
     @field_validator(
         "memory_window_size",
