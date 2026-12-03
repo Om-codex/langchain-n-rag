@@ -21,6 +21,7 @@ from memory.qdrant_memory import (
     upsert_memories,
 )
 from memory.schemas import StoredMemory
+from memory.query_rewriter import rewrite_query
 
 logger = logging.getLogger(__name__)
 
@@ -265,15 +266,29 @@ def build_context(
 
     if top_k:
         try:
-            query_vector = get_embedding_model().embed_query(question)
+            # Generate a context-aware search query.
+            search_query = rewrite_query(
+                question=question,
+                history=history,
+                max_history=4,
+            )
 
+            # Generate embedding using the rewritten query.
+            query_vector = get_embedding_model().embed_query(
+                search_query
+            )
             hits = search_memories(
                 query_vector,
                 str(user_id),
                 k=top_k,
                 score_threshold=score_threshold,
             )
-
+            
+            logger.info(
+                "Retrieved %d long-term memory candidates.",
+                len(hits),
+            )
+            
             haystack = _normalize_text(
                 f"{format_history(history)}\n{question}"
             )
