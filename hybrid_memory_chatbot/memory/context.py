@@ -51,8 +51,9 @@ def _coerce_float(value: object, default: float) -> float:
 DEFAULT_WINDOW_SIZE = 6
 DEFAULT_TOP_K = 10
 DEFAULT_SCORE_THRESHOLD = 0.50
-DEFAULT_TOKEN_BUDGET = 1800
+DEFAULT_TOKEN_BUDGET = 3000
 MESSAGE_TOKEN_OVERHEAD = 4
+DEFAULT_LONG_TERM_RATIO = 0.40
 
 WINDOW_SIZE = _coerce_int(
     getattr(settings, "memory_window_size", None),
@@ -70,7 +71,15 @@ TOKEN_BUDGET = _coerce_int(
     getattr(settings, "memory_token_budget", None),
     DEFAULT_TOKEN_BUDGET,
 )
+LONG_TERM_RATIO = _coerce_float(
+    getattr(settings, "memory_long_term_ratio", None),
+    DEFAULT_LONG_TERM_RATIO,
+)
 
+LONG_TERM_RATIO = max(
+    0.0,
+    min(1.0, LONG_TERM_RATIO),
+)
 
 class MemoryContext(BaseModel):
     """Token-budgeted inputs for the hybrid prompt."""
@@ -232,6 +241,119 @@ def _is_duplicate(memory: StoredMemory, haystack: str) -> bool:
     content = _normalize_text(memory.content)
     return bool(content) and content in haystack
 
+def apply_token_budget(
+    history: list[BaseMessage],
+    memories: list[StoredMemory],
+    question: str,
+    token_budget: int = TOKEN_BUDGET,
+    long_term_ratio: float = LONG_TERM_RATIO,
+) -> tuple[list[BaseMessage], list[StoredMemory], int]:
+
+    """Allocate tokens between short-term and long-term memory."""
+
+    token_budget = max(0, int(token_budget))
+    long_term_ratio = max(0.0, min(1.0, long_term_ratio))
+
+    # Avoid modifying the original lists.
+    history = list(history)
+    memories = list(memories)
+
+    # 1. Reserve tokens for the current question.
+    question_tokens = count_tokens(question)
+
+    available_tokens = max(
+        0,
+        token_budget - question_tokens,
+    )
+
+    # 2. Calculate initial allocations.
+    long_term_budget = int(
+        available_tokens * long_term_ratio
+    )
+
+    short_term_budget = (
+        available_tokens - long_term_budget
+    )
+
+    # 3. Calculate actual token requirements.
+    history_tokens = count_message_tokens(history)
+
+    memory_tokens = count_tokens(
+        format_memories(memories)
+    )
+
+    # 4. Reallocate unused short-term tokens.
+    if history_tokens < short_term_budget:
+
+        unused = short_term_budget - history_tokens
+
+        long_term_budget += unused
+        short_term_budget -= unused
+
+    # 5. Reallocate unused long-term tokens.
+    if memory_tokens < long_term_budget:
+
+        unused = long_term_budget - memory_tokens
+
+        short_term_budget += unused
+        long_term_budget -= unused
+
+    # 6. Trim oldest short-term messages.
+    while history and history_tokens > short_term_budget:
+
+        history.pop(0)
+
+        history_tokens = count_message_tokens(history)
+
+    # Avoid starting the history with an orphan AI response.
+    while history and history[0].type == "ai":
+
+        history.pop(0)
+
+    history_tokens = count_message_tokens(history)
+
+    # 7. Give newly freed history tokens to long-term memory.
+    unused_history_tokens = max(
+        0,
+        short_term_budget - history_tokens,
+    )
+
+    long_term_budget += unused_history_tokens
+
+    # 8. Remove least relevant memories.
+    while memories and memory_tokens > long_term_budget:
+
+        memories.pop()
+
+        memory_tokens = count_tokens(
+            format_memories(memories)
+        )
+
+    # 9. Calculate final token usage.
+    total_tokens = (
+        question_tokens
+        + history_tokens
+        + memory_tokens
+    )
+
+    if total_tokens > token_budget:
+        logger.warning(
+            "Question exceeds context budget: %d > %d",
+            total_tokens,
+            token_budget,
+        )
+
+    logger.info(
+        "Context tokens: question=%d history=%d "
+        "memories=%d total=%d budget=%d",
+        question_tokens,
+        history_tokens,
+        memory_tokens,
+        total_tokens,
+        token_budget,
+    )
+
+    return history, memories, total_tokens
 
 def build_context(
     question: str,
@@ -283,12 +405,10 @@ def build_context(
                 k=top_k,
                 score_threshold=score_threshold,
             )
-            
             logger.info(
                 "Retrieved %d long-term memory candidates.",
                 len(hits),
             )
-            
             haystack = _normalize_text(
                 f"{format_history(history)}\n{question}"
             )
@@ -312,46 +432,32 @@ def build_context(
             )
             ranked = []
 
-    memories = [memory for memory, _ in ranked]
+    # Extract ranked memory objects.
+    memories = [
+        memory for memory, _ in ranked
+    ]
+
+    # 4. Apply dynamic token allocation.
+    history, memories, total = apply_token_budget(
+        history=history,
+        memories=memories,
+        question=question,
+        token_budget=token_budget,
+        long_term_ratio=LONG_TERM_RATIO,
+    )
+
+    # 5. Format the final selected memories.
     memories_text = format_memories(memories)
 
-    # 3. Token budget accounting.
-    question_tokens = count_tokens(question)
-    history_tokens = count_message_tokens(history)
-    memory_tokens = count_tokens(memories_text)
-    total = question_tokens + history_tokens + memory_tokens
+    logger.info(
+        "Final context: %d history messages, "
+        "%d long-term memories, %d tokens.",
+        len(history),
+        len(memories),
+        total,
+    )
 
-    # 4. Trim memories first, then oldest history.
-    if total > token_budget:
-        while memories and total > token_budget:
-            memories.pop()
-            memories_text = format_memories(memories)
-            memory_tokens = count_tokens(memories_text)
-            total = question_tokens + history_tokens + memory_tokens
-
-        while history and total > token_budget:
-            history.pop(0)
-            history_tokens = count_message_tokens(history)
-            total = question_tokens + history_tokens + memory_tokens
-
-        if total > token_budget and history:
-            history = []
-            history_tokens = 0
-            total = question_tokens + memory_tokens
-
-        if total > token_budget:
-            logger.warning(
-                "Context still exceeds budget (%d > %d).",
-                total,
-                token_budget,
-            )
-        else:
-            logger.warning(
-                "Context trimmed to %d tokens (budget %d).",
-                total,
-                token_budget,
-            )
-
+    # 6. Return the final context.
     return MemoryContext(
         history=history,
         memories=memories,
