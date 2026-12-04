@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 _PACKAGE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(_PACKAGE_DIR / ".env", override=True)
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_groq import ChatGroq
 
@@ -17,9 +17,11 @@ from db.connection import SessionFactory, init_db
 from memory.context import (
     MemoryContext,
     build_context,
-    remember_turn,
     session_id_for,
+    load_recent_rows,
+    WINDOW_SIZE,
 )
+from memory.background import submit_memory_task
 
 init_db()
 
@@ -94,33 +96,75 @@ def ask_with_context(
     question: str,
     user_id: str,
 ) -> tuple[str, MemoryContext]:
-    """Answer and return the exact context used for that answer."""
+
     session_id = session_id_for(user_id)
+
     history = get_session_history(session_id)
 
+    # 1. Build hybrid memory context.
     context = build_context(
         question,
         user_id,
         session_id=session_id,
     )
 
+    # 2. Prepare prompt inputs.
     inputs = context.as_prompt_inputs()
-    inputs["memories"] = inputs["memories"] or "(none)"
 
-    response = chain.invoke(inputs)
-    answer = _answer_text(response)
-
-    # Persist the completed turn only after a successful answer.
-    history.add_message(HumanMessage(content=question))
-    history.add_message(AIMessage(content=answer))
-
-    # Fail-open: context.remember_turn logs and returns on memory errors.
-    remember_turn(
-        history.messages,
-        user_id,
-        session_id=session_id,
+    inputs["memories"] = (
+        inputs["memories"] or "(none)"
     )
 
+    # 3. Generate answer.
+    response = chain.invoke(inputs)
+
+    answer = _answer_text(response)
+
+    # 4. Capture recent history before saving the turn.
+    recent_rows = load_recent_rows(
+        session_id,
+        limit=max(0, WINDOW_SIZE - 2),
+    )
+
+    message_types = {
+        "human": HumanMessage,
+        "ai": AIMessage,
+        "system": SystemMessage,
+    }
+
+    recent_messages = [
+        message_types.get(
+            row.role, HumanMessage
+        )(content=row.content)
+        for row in recent_rows
+    ]
+
+    source_message_ids = [
+        row.id for row in recent_rows
+    ]
+
+    # 5. Persist the current conversation turn.
+    turn_ids = history.add_turn(
+        question=question,
+        answer=answer,
+    )
+
+    recent_messages.extend([
+        HumanMessage(content=question),
+        AIMessage(content=answer),
+    ])
+
+    source_message_ids.extend(turn_ids)
+
+    # 6. Schedule background memory processing.
+    submit_memory_task(
+        messages=recent_messages,
+        user_id=user_id,
+        session_id=session_id,
+        source_message_ids=source_message_ids,
+    )
+
+    # 7. Return without waiting for memory processing.
     return answer, context
 
 
@@ -131,5 +175,29 @@ def ask(question: str, user_id: str) -> str:
 
 
 if __name__ == "__main__":
-    print(ask("My name is Om.", "123"))
-    print(ask("What is my name?", "123"))
+
+    import logging
+    from time import perf_counter
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format=(
+            "%(asctime)s | %(threadName)s | "
+            "%(levelname)s | %(message)s"
+        ),
+    )
+
+    start = perf_counter()
+
+    answer = ask(
+        "My preferred programming language is Python.",
+        "123",
+    )
+
+    print(f"\nAnswer: {answer}")
+
+    print(
+        f"Response time: "
+        f"{perf_counter() - start:.3f} seconds",
+        flush=True,
+    )
