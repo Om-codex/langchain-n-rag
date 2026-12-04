@@ -56,3 +56,38 @@ class PostgresChatMessageHistory(BaseChatMessageHistory):
         delete(ChatMessage).where(ChatMessage.session_id == self.session_id)
       )
       db.commit()
+
+  def add_turn(
+      self,
+      question: str,
+      answer: str,
+  ) -> list[int]:
+      """Save a complete conversation turn."""
+
+      with self.SessionFactory() as db:
+
+          rows = [
+              ChatMessage(
+                  session_id=self.session_id,
+                  role="human",
+                  content=question,
+              ),
+              ChatMessage(
+                  session_id=self.session_id,
+                  role="ai",
+                  content=answer,
+              ),
+          ]
+
+          db.add_all(rows)
+
+          db.flush()
+
+          message_ids = [
+              row.id for row in rows
+          ]
+
+          db.commit()
+
+          return message_ids
+
